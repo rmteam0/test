@@ -1,15 +1,55 @@
 {
+  "_comment": "Flags for claude/codex/agy/grok copied from Consilium's adapters (verified by that project on 2026-11-22). `{prompt}` is replaced by the full prompt; providers without it read the prompt from stdin. `--safe-mode --tools ''` keeps Claude from loading your plugins, hooks, MCP servers and tools: a guardian only reads what it is given.",
   "providers": {
-    "claude": ["claude", "-p"],
-    "codex":  ["codex", "exec", "-"],
-    "gemini": ["gemini", "-p", "Follow the instructions given on stdin."],
-    "grok":   ["grok", "-p", "Follow the instructions given on stdin."]
+    "claude": [
+      "claude",
+      "-p",
+      "--strict-mcp-config",
+      "--safe-mode",
+      "--tools",
+      ""
+    ],
+    "codex": [
+      "codex",
+      "exec",
+      "--json",
+      "--skip-git-repo-check",
+      "{prompt}"
+    ],
+    "gemini": [
+      "agy",
+      "-p",
+      "{prompt}"
+    ],
+    "grok": [
+      "grok",
+      "-p",
+      "{prompt}",
+      "--no-auto-update"
+    ]
   },
   "guardians": {
-    "strategy":    ["claude", "codex"],
-    "logic":       ["codex", "gemini", "claude"],
-    "competition": ["gemini", "grok", "claude"]
+    "strategy": [
+      "claude",
+      "codex",
+      "gemini"
+    ],
+    "logic": [
+      "codex",
+      "gemini",
+      "claude"
+    ],
+    "competition": [
+      "gemini",
+      "grok",
+      "codex",
+      "claude"
+    ]
   },
-  "synthesizer": ["claude", "codex"],
+  "synthesizer": [
+    "claude",
+    "codex",
+    "gemini"
+  ],
   "timeout": 600
 }

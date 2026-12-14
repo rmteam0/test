@@ -5,7 +5,8 @@ prompt = sys.stdin.read()
 if "Role: Synthesizer" in prompt:
     print("Decision needed: drop the enterprise SSO feature.")
 else:
-    print('''Review done.
+    print("Round 2 seen." if "<other_guardians>" in prompt else "Review done.")
+    print('''
 ```json
 {"verdict": "BLOCK", "findings": [
  {"claim": "breaks non-goal", "evidence": "no enterprise features", "severity": "high", "fix": "drop SSO"},
