@@ -1,0 +1,15 @@
+{
+  "providers": {
+    "claude": ["claude", "-p"],
+    "codex":  ["codex", "exec", "-"],
+    "gemini": ["gemini", "-p", "Follow the instructions given on stdin."],
+    "grok":   ["grok", "-p", "Follow the instructions given on stdin."]
+  },
+  "guardians": {
+    "strategy":    ["claude", "codex"],
+    "logic":       ["codex", "gemini", "claude"],
+    "competition": ["gemini", "grok", "claude"]
+  },
+  "synthesizer": ["claude", "codex"],
+  "timeout": 600
+}
