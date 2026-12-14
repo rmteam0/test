@@ -4,6 +4,7 @@ check their evidence against the project brain, and write one summary for the hu
 
 Usage:
   python3 harness.py review PROPOSAL.md [--brain brain] [--config harness.json] [--rounds 1|2]
+  python3 harness.py deliberate QUESTION.md [--brain brain] [--config harness.json]
   python3 harness.py check-quotes FILE.md ...   # verify "quote" (url) pairs against the live page
 """
 import argparse, concurrent.futures as cf, datetime, html, json, pathlib, re, shutil, subprocess, sys, tempfile, urllib.request
@@ -71,6 +72,14 @@ def parse_verdict(text: str) -> dict:
         return v
     except Exception:
         return {"verdict": "UNPARSED", "findings": []}
+
+
+def last_json(text: str) -> dict:
+    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.S)
+    try:
+        return json.loads(blocks[-1])
+    except Exception:
+        return {}
 
 
 def norm(s: str) -> str:
@@ -170,6 +179,146 @@ def review(a):
     return 1 if any(v["verdict"] in ("BLOCK", "UNPARSED") for _, _, v in results) else 0
 
 
+# ---------- deliberate ----------
+
+def verify_item(item: dict, local: str, cache: dict) -> str:
+    """Tag one claim/judgment/objection: verified | unverified | assumption.
+    Models often label a quote (`STRATEGY.md: "..."`) or give two; every quoted segment must be found."""
+    ev = item.get("evidence", "") or ""
+    if not ev.strip():
+        return "assumption"
+    quotes = [norm(q) for q in re.findall(r'["“]([^"”]{8,})["”]', ev)] or [norm(ev)]
+    url = item.get("url", "")
+    if url:
+        if url not in cache:
+            try:
+                cache[url] = page_text(url)
+            except Exception as e:
+                cache[url] = f"FETCH FAILED: {e}"
+        text = cache[url]
+    else:
+        text = local
+    return "verified" if all(q in text for q in quotes) else "unverified"
+
+
+def deliberate(a):
+    """Diverge (independent) -> verify (code) -> cross-examine -> defend contested -> chair selects."""
+    cfg = json.loads(pathlib.Path(a.config).read_text())
+    question = pathlib.Path(a.question).read_text()
+    brain = load_brain(pathlib.Path(a.brain))
+    local = norm(brain + question)
+    lenses = json.loads((ROOT / "protocol" / "lenses.json").read_text())
+    seats = cfg["seats"]  # [["claude", ...], ["codex", ...], ...] one fallback ladder per seat
+    cache, timeout = {}, cfg["timeout"]
+    (ROOT / "runs").mkdir(exist_ok=True)
+    run_dir = pathlib.Path(tempfile.mkdtemp(prefix=datetime.datetime.now().strftime("%Y%m%d-%H%M%S-delib-"),
+                                            dir=ROOT / "runs"))
+    ctx = f"<brain>\n{brain}\n</brain>\n\n<question>\n{question}\n</question>\n"
+
+    def stage(name, letter, ladder, prompt, exclude=()):
+        provider, out = call(cfg["providers"], ladder, prompt, timeout, exclude)
+        (run_dir / f"{name}-{letter}.md").write_text(f"<!-- provider: {provider} -->\n{out}")
+        return provider, last_json(out)
+
+    # Stage 1: independent answers, one lens per seat, no sharing.
+    def diverge(i):
+        letter = chr(65 + i)
+        prompt = (ROOT / "protocol" / "diverge.md").read_text().replace("{lens}", lenses[i % len(lenses)]) + "\n" + ctx
+        provider, v = stage("diverge", letter, seats[i], prompt)
+        claims = [{"id": f"C{i}{k}", "by": letter, **c,
+                   "tag": verify_item(c, local, cache)} for k, c in enumerate(v.get("claims", []))]
+        ideas = [{"id": f"I{i}{k}", "by": letter, **d} for k, d in enumerate(v.get("ideas", []))]
+        return {"letter": letter, "provider": provider, "answer": v.get("answer", ""), "claims": claims, "ideas": ideas}
+
+    with cf.ThreadPoolExecutor() as ex:
+        parts = [p for p in ex.map(diverge, range(len(seats))) if p["provider"]]
+    if len(parts) < 2:
+        print("Need at least two working participants; got", len(parts)); return 1
+
+    all_claims = [c for p in parts for c in p["claims"]]
+    all_ideas = [d for p in parts for d in p["ideas"]]
+    public = lambda c: {k: c[k] for k in ("id", "claim", "tag")}
+
+    # Stage 2: everyone judges everyone else's claims and attacks every idea.
+    dropped_obj = {}
+
+    def cross(p):
+        others = [public(c) for c in all_claims if c["by"] != p["letter"]]
+        prompt = ((ROOT / "protocol" / "cross.md").read_text() + "\n" + ctx
+                  + f"<claims>\n{json.dumps(others, ensure_ascii=False)}\n</claims>\n"
+                  + f"<ideas>\n{json.dumps([{k: d[k] for k in ('id', 'idea')} for d in all_ideas], ensure_ascii=False)}\n</ideas>\n")
+        provider, v = stage("cross", p["letter"], seats[ord(p["letter"]) - 65], prompt)
+        for j in v.get("judgments", []):
+            j["by"], j["tag"] = p["letter"], verify_item(j, local, cache)
+            if j.get("stance") == "disagree" and j["tag"] != "verified":
+                j["stance"] = "cannot tell"  # disagreement without evidence is an opinion
+        known = {d["id"] for d in all_ideas}
+        objs = [o for o in v.get("objections", []) if o.get("idea_id") in known]
+        dropped_obj[p["letter"]] = len(v.get("objections", [])) - len(objs)
+        for o in objs:
+            o["by"], o["tag"] = p["letter"], verify_item(o, local, cache)
+        return v.get("judgments", []), objs
+
+    with cf.ThreadPoolExecutor() as ex:
+        cross_out = list(ex.map(cross, parts))
+    judgments = [j for js, _ in cross_out for j in js]
+    objections = [o for _, os_ in cross_out for o in os_]
+    contested = {j["id"] for j in judgments if j["stance"] == "disagree"}
+
+    # Stage 3: only authors of contested claims speak again (debate only where there is disagreement).
+    decisions = []
+
+    def defend(p):
+        mine = [c for c in p["claims"] if c["id"] in contested]
+        if not mine:
+            return []
+        challenges = [{"id": j["id"], "evidence": j["evidence"], "url": j.get("url", "")} for j in judgments
+                      if j["id"] in {c["id"] for c in mine} and j["stance"] == "disagree"]
+        prompt = ((ROOT / "protocol" / "defend.md").read_text() + "\n" + ctx
+                  + f"<your_claims>\n{json.dumps(mine, ensure_ascii=False)}\n</your_claims>\n"
+                  + f"<challenges>\n{json.dumps(challenges, ensure_ascii=False)}\n</challenges>\n")
+        _, v = stage("defend", p["letter"], seats[ord(p["letter"]) - 65], prompt)
+        out = v.get("decisions", [])
+        for d in out:
+            d["by"], d["tag"] = p["letter"], verify_item(d, local, cache)
+        return out
+
+    if contested:
+        with cf.ThreadPoolExecutor() as ex:
+            decisions = [d for ds in ex.map(defend, parts) for d in ds]
+        for d in decisions:
+            if d.get("decision") == "withdraw":
+                for c in all_claims:
+                    if c["id"] == d["id"]:
+                        c["tag"] = "withdrawn"
+
+    # Stage 4: a chair that did not take part selects.
+    dossier = {"answers": [{"by": p["letter"], "answer": p["answer"]} for p in parts],
+               "claims": [{**public(c), "by": c["by"], "contested": c["id"] in contested} for c in all_claims],
+               "judgments": [{k: j.get(k, "") for k in ("id", "by", "stance", "evidence", "tag")} for j in judgments],
+               "ideas": [{k: d[k] for k in ("id", "by", "idea", "why")} for d in all_ideas],
+               "objections": [{k: o.get(k, "") for k in ("idea_id", "by", "objection", "evidence", "tag")} for o in objections],
+               "defenses": [{k: d.get(k, "") for k in ("id", "by", "decision", "note", "tag")} for d in decisions]}
+    (run_dir / "dossier.json").write_text(json.dumps(dossier, indent=2, ensure_ascii=False))
+    chair_prompt = (ROOT / "protocol" / "chair.md").read_text() + "\n" + ctx + f"<dossier>\n{json.dumps(dossier, ensure_ascii=False)}\n</dossier>\n"
+    chair, memo = call(cfg["providers"], cfg["chair"], chair_prompt, timeout)
+
+    tags = [c["tag"] for c in all_claims]
+    head = (f"# Deliberation: {a.question}\n\nParticipants: "
+            + ", ".join(f"{p['letter']}={p['provider']}" for p in parts)
+            + f"; chair={chair}\n\nClaims: {len(tags)} total, {tags.count('verified')} verified, "
+            f"{tags.count('assumption')} assumptions, {tags.count('unverified')} unverified (quote not found), "
+            f"{tags.count('withdrawn')} withdrawn after challenge. Contested: {len(contested)}. "
+            f"Ideas: {len(all_ideas)}, objections with verified evidence: "
+            f"{sum(o['tag'] == 'verified' for o in objections)}/{len(objections)}"
+            + (f"; dropped objections with no valid idea id: {dropped_obj}" if any(dropped_obj.values()) else "")
+            + f".\n\n## Chair memo\n\n{memo}\n")
+    (run_dir / "summary.md").write_text(head)
+    print(head)
+    print(f"Saved to {run_dir}")
+    return 0
+
+
 # ---------- check-quotes ----------
 
 QUOTE_RE = re.compile(r'"([^"\n]{12,})"\s*\((https?://[^\s)]+)\)')
@@ -217,6 +366,11 @@ def main():
     r.add_argument("--config", default=str(ROOT / "harness.json"))
     r.add_argument("--rounds", type=int, default=1, choices=[1, 2])
     r.set_defaults(fn=review)
+    d = sub.add_parser("deliberate")
+    d.add_argument("question")
+    d.add_argument("--brain", default="brain")
+    d.add_argument("--config", default=str(ROOT / "harness.json"))
+    d.set_defaults(fn=deliberate)
     c = sub.add_parser("check-quotes")
     c.add_argument("files", nargs="+")
     c.set_defaults(fn=check_quotes)

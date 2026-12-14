@@ -51,5 +51,26 @@
     "codex",
     "gemini"
   ],
-  "timeout": 600
+  "timeout": 600,
+  "seats": [
+    [
+      "claude",
+      "codex"
+    ],
+    [
+      "codex",
+      "gemini"
+    ],
+    [
+      "gemini",
+      "grok",
+      "claude"
+    ]
+  ],
+  "chair": [
+    "claude",
+    "codex",
+    "gemini"
+  ],
+  "_comment_deliberate": "deliberate: one fallback ladder per seat; seats should be different model families. The chair should be the strongest model; it is anonymized so it may be one of the families."
 }

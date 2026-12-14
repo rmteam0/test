@@ -71,3 +71,32 @@ class Helpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Deliberate(unittest.TestCase):
+    def test_pipeline_verifies_contests_and_withdraws(self):
+        fake = [sys.executable, str(ROOT / "tests" / "fake_delib.py")]
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            (d / "brain").mkdir()
+            (d / "brain" / "STRATEGY.md").write_text("- Works fully offline; no data leaves the laptop.\n")
+            (d / "q.md").write_text("What should we build next?")
+            cfg = {"providers": {"A": fake + ["A"], "B": fake + ["B"]}, "seats": [["A"], ["B"]],
+                   "chair": ["A"], "guardians": {}, "synthesizer": [], "timeout": 30}
+            (d / "cfg.json").write_text(json.dumps(cfg))
+            r = subprocess.run([sys.executable, str(ROOT / "harness.py"), "deliberate", str(d / "q.md"),
+                                "--brain", str(d / "brain"), "--config", str(d / "cfg.json")],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            run_dir = pathlib.Path(r.stdout.strip().splitlines()[-1].removeprefix("Saved to "))
+            dossier = json.loads((run_dir / "dossier.json").read_text())
+        tags = {c["id"]: c["tag"] for c in dossier["claims"]}
+        # C00: verified in brain, then challenged with verified evidence and withdrawn by its author.
+        self.assertEqual(tags["C00"], "withdrawn")
+        self.assertEqual(tags["C01"], "unverified")   # invented quote
+        self.assertEqual(tags["C02"], "assumption")   # no evidence
+        stances = {(j["id"], j["by"]): j["stance"] for j in dossier["judgments"]}
+        self.assertEqual(stances[("C00", "B")], "disagree")
+        self.assertEqual(stances[("C01", "B")], "cannot tell")  # disagreement without evidence is downgraded
+        self.assertTrue((run_dir / "defend-A.md").exists())
+        self.assertIn("CHAIR MEMO", r.stdout)
